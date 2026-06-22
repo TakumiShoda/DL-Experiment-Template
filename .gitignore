@@ -1,0 +1,66 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pytype/
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and experiment tracking
+logs/
+*.log
+tensorboard/
+events.out.tfevents.*
+mlruns/
+mlartifacts/
+mlflow.db
+*.sqlite
+*.sqlite3
+
+# Data
+data/
+tmp/
+temp/
+
+# Models and generated artifacts
+artifacts/
+models/
+checkpoints/
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.h5
+*.keras
+*.pb
+*.tflite
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
