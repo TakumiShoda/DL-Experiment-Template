@@ -68,7 +68,7 @@ GPU が利用できない環境では `torch.cuda.is_available: False` と表示
 
 ## 主要パッケージ
 
-- 深層学習: PyTorch, torchvision, torchaudio, Transformers, Accelerate
+- 深層学習: PyTorch, torchvision, torchaudio, Transformers, Accelerate, RF-DETR
 - データ分析: NumPy, Polars, SciPy, scikit-learn
 - 可視化: Matplotlib, Seaborn, Plotly, TensorBoard
 - データセット/前処理: datasets, Pillow, OpenCV
@@ -76,6 +76,178 @@ GPU が利用できない環境では `torch.cuda.is_available: False` と表示
 - 開発補助: JupyterLab, ipykernel, pytest, Ruff
 
 依存関係の直接指定とバージョンは [pyproject.toml](pyproject.toml) に集約しています。
+
+## RF-DETR インスタンスセグメンテーション
+
+このテンプレートでは RF-DETR は `train.py` で学習し、`infer_official.py` で held-out split の精度評価、`model.predict()` ベースの推論、confusion matrix 生成をまとめて行います。学習タスクは `RFDETRSeg*` 系を使うため、インスタンスセグメンテーションです。データセットは instance mask を含む COCO 形式を前提にしてください。
+
+`infer_official.py` は 1 本の入口ですが、内部では 2 段です。
+
+- まず RF-DETR 公式の evaluation primitive (`trainer.validate(...)` / `trainer.test(...)`) を呼んで `metrics.json` の `official_metrics` を出す
+- 次に notebook に近い `model.predict()` 経路で `predictions.jsonl`、`latency.json`、confusion matrix を出す
+
+つまり、メトリクス算出を `pycocotools.COCOeval` で自前実装する必要はありません。RF-DETR 公式の evaluator が `bbox` / `segm` の mAP, mAR, F1 を返します。
+
+予測済みの `predictions.jsonl` と COCO annotation から、mask IoU ベースの confusion matrix を作る補助スクリプトも用意しています。
+
+```bash
+uv run python scripts/build_confusion_matrix.py \
+  --annotation data/test/_annotations.coco.json \
+  --predictions artifacts/rfdetr_seg_nano/20260625_120000/test/predictions.jsonl \
+  --output-dir artifacts/rfdetr_seg_nano/20260625_120000/test/confusion_matrix \
+  --iou-threshold 0.5
+```
+
+出力:
+
+- `confusion_matrix_counts.csv`
+- `confusion_matrix_normalized.csv`
+- `confusion_matrix.png`
+- `confusion_matrix_summary.json`
+
+学習:
+
+```bash
+uv run python train.py \
+  --dataset-dir datasets/my_dataset \
+  --output-dir artifacts/rfdetr_seg_medium/20260625_120000 \
+  --model-size medium \
+  --epochs 40 \
+  --batch-size 2 \
+  --grad-accum-steps 8 \
+  --lr 3e-5 \
+  --lr-encoder 1.5e-4 \
+  --weight-decay 1e-4 \
+  --warmup-epochs 0.0 \
+  --use-ema \
+  --eval-interval 1 \
+  --resolution 648
+```
+
+公式 notebook に近い高レベル API で学習だけ回したい場合は、薄いラッパーの `train_official.py` も使えます。
+
+```bash
+uv run python train_official.py \
+  --dataset-dir data \
+  --model-size nano \
+  --epochs 40 \
+  --batch-size 4 \
+  --grad-accum-steps 4 \
+  --resolution 648
+```
+
+`--output-dir` を省略した場合は、`artifacts/rfdetr_seg_<model>_official/<YYYYmmdd_HHMMSS>/` が自動作成されます。  
+固定の出力先を使いたい場合だけ `--output-dir ...` を明示してください。
+
+`run_n.sh`, `run_s.sh`, `run_m.sh`, `run_l.sh` の学習ステップも、この `train_official.py` を呼ぶ形に揃えています。  
+学習後は二段構えです。
+
+- `export_tensorrt.py` / `benchmark_tensorrt.py`: `model.export(...)` で ONNX を出し、`trtexec` で FP16 / batch size 1 の TensorRT engine と latency を出す
+- `infer_official.py`: 公式 evaluator で `metrics.json` を出し、続けて notebook に近い `model.predict()` 経路で `latency.json` と confusion matrix を出す
+
+このラッパーは Roboflow COCO 形式を前提にします。最低限、次の構成が必要です。
+
+```text
+data/
+  train/
+    _annotations.coco.json
+  valid/
+    _annotations.coco.json
+```
+
+追加した主な学習パラメータ:
+
+- `--warmup-epochs`: LR warmup の長さ
+- `--weight-decay`: optimizer の weight decay
+- `--use-ema` / `--no-use-ema`: EMA を使うか
+- `--eval-interval`: validation metric の算出間隔
+- `--lr-encoder`: backbone encoder 側の学習率
+
+小規模データで forgetting を抑えたい場合の例:
+
+```bash
+uv run python train.py \
+  --dataset-dir datasets/my_dataset \
+  --output-dir artifacts/rfdetr_seg_medium/20260625_120000 \
+  --model-size medium \
+  --epochs 25 \
+  --batch-size 2 \
+  --grad-accum-steps 8 \
+  --lr 1e-5 \
+  --lr-encoder 5e-6 \
+  --weight-decay 1e-4 \
+  --warmup-epochs 1.0 \
+  --use-ema \
+  --eval-interval 1 \
+  --resolution 648
+```
+
+TensorRT export / benchmark:
+
+```bash
+uv run python export_tensorrt.py \
+  --weights artifacts/rfdetr_seg_medium/20260625_120000/checkpoint_best_total.pth \
+  --model-size medium \
+  --output-dir artifacts/rfdetr_seg_medium/20260625_120000/tensorrt \
+  --batch-size 1 \
+  --resolution 648
+
+uv run python benchmark_tensorrt.py \
+  --engine artifacts/rfdetr_seg_medium/20260625_120000/tensorrt/rfdetr-seg-medium.engine \
+  --output-dir artifacts/rfdetr_seg_medium/20260625_120000/tensorrt
+```
+
+推論と評価:
+
+```bash
+uv run python infer_official.py \
+  --dataset-dir datasets/my_dataset \
+  --split test \
+  --weights artifacts/rfdetr_seg_medium/20260625_120000/checkpoint_best_total.pth \
+  --model-size medium \
+  --resolution 648 \
+  --threshold 0.5 \
+  --batch-size 4 \
+  --output-dir artifacts/rfdetr_seg_medium/20260625_120000/test \
+  --save-annotated
+```
+
+出力:
+
+- `artifacts/rfdetr_seg_medium/<timestamp>/tensorrt/export_metadata.json`: ONNX export 条件
+- `artifacts/rfdetr_seg_medium/<timestamp>/tensorrt/engine_build.json`: `trtexec` による engine 化の記録
+- `artifacts/rfdetr_seg_medium/<timestamp>/tensorrt/latency_tensorrt.json`: TensorRT engine の latency 集計
+- `artifacts/rfdetr_seg_medium/<timestamp>/test/metrics.json`: 公式 evaluator が返す最終精度
+- `artifacts/rfdetr_seg_medium/<timestamp>/test/predictions.jsonl`: 画像ごとの推論結果
+- `artifacts/rfdetr_seg_medium/<timestamp>/test/latency.json`: `model.predict()` ベースのレイテンシー集計
+- `artifacts/rfdetr_seg_medium/<timestamp>/test/annotated/`: mask と bbox を描画した画像
+- `artifacts/rfdetr_seg_medium/<timestamp>/test/confusion_matrix_score_*`: predictions から生成した confusion matrix 一式
+
+注意:
+
+- `run_*.sh` では `tensorrt/` に ONNX/TensorRT 由来の出力、`test/` に `metrics.json`, `predictions.jsonl`, `latency.json`, `confusion_matrix_score_*/` をまとめて保存します。
+- TensorRT 段は `trtexec` バイナリが必要です。PATH 上にない場合は `TRTEXEC_BIN=/path/to/trtexec` を指定してください。
+- `infer_official.py` 単体で official evaluator と `model.predict()` の両方を呼びます。
+
+`run_n.sh` などの学習ループは、既定で `artifacts/rfdetr_seg_<model>/<YYYYmmdd_HHMMSS>/` に出力します。  
+そのため、古い run は既定では上書きされません。固定パスに出したい場合だけ `OUTPUT_DIR=...` を明示してください。
+
+現在の `run_*.sh` の既定ハイパーパラメータは、`data/train` を 1000 枚に prune した前提で調整しています。  
+特に `grad_accum_steps` と `warmup_epochs` は、train split 縮小で不足しやすい optimizer step 数を補う方向で見直しています。
+
+`--resolution` を省略した場合は、まず checkpoint metadata から解決し、見つからなければ `648` を使います。学習時と同じ解像度を指定してください。
+
+学習後に推論までまとめて回す場合:
+
+```bash
+./run_train_then_infer.sh
+```
+
+環境変数で主要パラメータを上書きできます。
+
+```bash
+MODEL_SIZE=small DATASET_DIR=datasets/my_dataset EPOCHS=30 ./run_train_then_infer.sh
+```
 
 ## 画像分類サンプル
 
@@ -112,6 +284,30 @@ MLflow UI は次で確認できます。
 ```bash
 uv run mlflow ui --backend-store-uri mlruns
 ```
+
+## FiftyOne で GT 可視化
+
+train split の GT bbox / instance mask をブラウザで確認する場合は、次を実行します。
+
+```bash
+uv sync --extra dev
+uv run python scripts/launch_fiftyone_train_gt.py \
+  --dataset-dir data/train \
+  --labels-path data/train/_annotations.coco.json \
+  --dataset-name train_gt_review \
+  --port 5152
+```
+
+起動すると最後に `URL: http://localhost:5152/datasets/train_gt_review` のような URL が出ます。  
+初回は 1000 枚分の import が走るため、数十秒ほどローディングが続きます。
+
+もしブラウザがずっと待ち状態のままなら、まず依存関係を lockfile どおりに戻してください。
+
+```bash
+uv sync --extra dev
+```
+
+その後に再度起動します。FiftyOne は `uv` 管理下で使う前提です。`uv pip install` だけで一時的に入れると、次の `uv run` で依存が戻って再発します。
 
 ## 推奨ディレクトリ
 

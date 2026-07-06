@@ -108,13 +108,21 @@ def main() -> int:
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    model = MODEL_CLASSES[args.model_size](pretrain_weights=str(args.weights))
-    # エクスポート解像度もモデル自身（チェックポイント）の値だけを使う。
-    # 外部から解像度を渡せると、学習・評価と異なる解像度でエンジンを作ってしまう
-    # 設定ミスが起きうるため、その入口（--resolution）を廃止した。チェックポイントに
-    # 記録があればそれを、無ければモデルの既定解像度を採用する（＝学習時と一致）。
+    # 学習時解像度をチェックポイントから復元し、その解像度で位置エンコーディング(PE)を
+    # ネイティブに構築する。モデルを既定解像度で構築してしまうと、export 時に DINOv2 が
+    # PE を antialias 付き bicubic で補間し、ONNX(opset<=17) が出力できず失敗する。
+    # resolution と positional_encoding_size を揃えて構築すれば補間が起きず、学習済み PE も
+    # そのまま使える。（Seg モデルは PE = resolution // patch_size の関係で pe_size を導ける。）
     resolution = infer_resolution_from_checkpoint(args.weights)
-    if resolution is None:
+    if resolution is not None:
+        patch_size = MODEL_CLASSES[args.model_size]._model_config_class().patch_size
+        model = MODEL_CLASSES[args.model_size](
+            pretrain_weights=str(args.weights),
+            resolution=resolution,
+            positional_encoding_size=resolution // patch_size,
+        )
+    else:
+        model = MODEL_CLASSES[args.model_size](pretrain_weights=str(args.weights))
         resolution = int(getattr(model.model, "resolution", model.model_config.resolution))
 
     onnx_path = model.export(

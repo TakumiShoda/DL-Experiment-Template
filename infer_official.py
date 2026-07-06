@@ -149,15 +149,22 @@ def apply_resolution_override(model: Any, resolution: int) -> None:
 
 
 def build_eval_stack(args: argparse.Namespace) -> tuple[Any, Any, Any, Any, Any]:
-    model = MODEL_CLASSES[args.model_size](pretrain_weights=str(args.weights))
-
-    # 評価解像度はモデル自身（チェックポイント）が持つ値だけを使う。
-    # 外部から解像度を渡せると、学習時と異なる解像度で評価してしまう設定ミスが
-    # 起きうるため、その入口（--resolution）を廃止した。チェックポイントに解像度が
-    # 記録されていればそれを採用し（＝学習時と一致）、無ければモデルの既定解像度になる。
+    # 学習時解像度をチェックポイントから復元し、その解像度でモデルを構築する。
+    # 既定解像度で構築してから解像度だけ後付けで上書きすると、PE パラメータが既定グリッドの
+    # まま残り、学習済み PE を一度既定へ落として評価時に再補間する「二重補間」で精度が劣化する。
+    # resolution と positional_encoding_size を揃えて構築すれば、学習済み PE をそのまま使える。
+    # （Seg モデルは PE = resolution // patch_size の関係。）外部からの解像度指定は廃止済み。
     resolution = infer_resolution_from_checkpoint(args.weights)
     if resolution is not None:
-        apply_resolution_override(model, resolution)
+        patch_size = MODEL_CLASSES[args.model_size]._model_config_class().patch_size
+        model = MODEL_CLASSES[args.model_size](
+            pretrain_weights=str(args.weights),
+            resolution=resolution,
+            positional_encoding_size=resolution // patch_size,
+        )
+        apply_resolution_override(model, resolution)  # 各解像度属性を確実に同期
+    else:
+        model = MODEL_CLASSES[args.model_size](pretrain_weights=str(args.weights))
 
     train_kwargs: dict[str, Any] = {
         "dataset_dir": str(args.dataset_dir),

@@ -29,6 +29,12 @@ dependencies = [
     "mlflow==3.14.0",
     "tqdm==4.67.1",
     "rich==14.2.0",
+    "fiftyone==1.17.0",
+    "rfdetr[loggers,onnx,train]==1.8.1",
+    "pycocotools==2.0.11",
+    "python-pptx==1.0.2",
+    "onnx>=1.22.0",
+    "onnxruntime>=1.27.0",
 ]
 
 [project.optional-dependencies]
