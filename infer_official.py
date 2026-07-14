@@ -166,6 +166,9 @@ def build_eval_stack(args: argparse.Namespace) -> tuple[Any, Any, Any, Any, Any]
     else:
         model = MODEL_CLASSES[args.model_size](pretrain_weights=str(args.weights))
 
+    # 選択を per-query argmax に一本化（重複検出の根絶。TRT焼き込み版と同一ロジック）
+    install_argmax_selection(model)
+
     train_kwargs: dict[str, Any] = {
         "dataset_dir": str(args.dataset_dir),
         "output_dir": str(args.output_dir),
@@ -206,6 +209,45 @@ def normalize_prediction_batch(batch_prediction: Any) -> list[dict[str, torch.Te
     if isinstance(batch_prediction, tuple):
         return list(batch_prediction)
     return [batch_prediction]
+
+
+class _ArgmaxSelection:
+    """後処理のクラス選択を「クエリごとの argmax（実クラス1つに確定）」へ差し替えるラッパー。
+
+    どこで/なぜ: RF-DETR の後処理は sigmoid + top-k で、酷似クラス（例 6000_A/B）では同一クエリの
+    1つの箱が複数ラベルとして選ばれ、同じ箱が重複エントリになる（＝重複検出）。ここで各クエリの
+    実クラス（末尾の no-object 列を除く 0..C-1）のうち最大スコアの1クラスだけを残すよう pred_logits
+    をマスクすると、top-k は必然的に各クエリ1ラベルしか拾えなくなり、重複がそもそも発生しない。
+
+    利点: TRT へ焼き込む argmax 版デプロイと「同一の選択ロジック」で評価できる。前処理・箱/マスクの
+    後処理はライブラリ純正をそのまま流用（マスクするのは pred_logits のみ）。IoU閾値も不要。
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner  # 元の PostProcess インスタンス
+
+    def __call__(self, outputs: dict[str, torch.Tensor], target_sizes: torch.Tensor) -> Any:
+        logits = outputs["pred_logits"]              # [B, Q, C+1]（末尾列 = no-object）
+        num_real = logits.shape[-1] - 1              # 実クラス数（no-object を除く）
+        real = logits[..., :num_real]
+        max_val, max_idx = real.max(dim=-1, keepdim=True)
+        # 全クラスを強く抑制し、各クエリの argmax 実クラスだけ元のロジットに戻す
+        masked = torch.full_like(logits, -1e4)
+        masked.scatter_(-1, max_idx, max_val)
+        new_outputs = dict(outputs)
+        new_outputs["pred_logits"] = masked
+        return self.inner(new_outputs, target_sizes=target_sizes)
+
+
+def install_argmax_selection(model: Any) -> None:
+    """model.predict の選択を per-query argmax に一本化する（重複検出を根絶）。
+
+    ライブラリ本体は改変せず、実行時に PostProcess をラッパーへ差し替えるのみ。
+    """
+    pp = getattr(model.model, "postprocess", None)
+    if pp is None or isinstance(pp, _ArgmaxSelection):
+        return
+    model.model.postprocess = _ArgmaxSelection(pp)
 
 
 def sanitize_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
@@ -354,6 +396,7 @@ def run_official_evaluator(
         "prediction_threshold": prediction_threshold,
         "confusion_score_threshold": confusion_threshold,
         "prediction_capture_threshold": capture_threshold,
+        "selection": "per_query_argmax",
         "num_images": len(dataset),
         "official_metrics": sanitize_metrics(metrics),
     }
@@ -440,6 +483,8 @@ def main() -> int:
                 raise RuntimeError(f"Prediction batch mismatch: {len(prediction_list)} != {len(image_batch)}")
 
             for image_info, detections in zip(image_batch, prediction_list, strict=True):
+                # 選択は per-query argmax（install_argmax_selection）で既に1クエリ1ラベル化されており、
+                # 重複検出は発生しない。ここでの追加の重複除去は不要。
                 image_id = int(image_info["id"])
                 image_path = split_dir / str(image_info["file_name"])
                 confidences = detections.confidence if detections.confidence is not None else np.zeros((len(detections),))
