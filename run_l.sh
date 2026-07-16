@@ -60,6 +60,12 @@ EARLY_STOPPING_PATIENCE="${EARLY_STOPPING_PATIENCE:-10}"
 USE_EMA="${USE_EMA:-}"
 FREEZE_BACKBONE="${FREEZE_BACKBONE:-0}"
 PROGRESS_BAR="${PROGRESS_BAR:-tqdm}"
+# LETTERBOX: 学習・評価を letterbox（アス比保持＋黒パディング）で回す実験用スイッチ。
+# 既定は 0（OFF＝square-stretch）。検証の結果 square-stretch の方が精度が高かったため既定OFF。
+#   （letterbox: 既知micro precision 89.7% / 6000A↔B混同215 vs square: 92.1% / 176）
+# LETTERBOX=1 で letterbox 学習を再現可能。ON時は学習と整合させるため推論も
+# eval_letterbox.py(letterbox推論)に自動で切り替える。
+LETTERBOX="${LETTERBOX:-0}"
 
 mkdir -p "${OUTPUT_DIR}"
 echo "[run] output_dir=${OUTPUT_DIR}"
@@ -129,6 +135,10 @@ if [[ "${FREEZE_BACKBONE}" == "1" ]]; then
   echo "[warn] FREEZE_BACKBONE=1 was requested, but official RF-DETR .train() does not expose freeze_backbone. Ignoring."
 fi
 
+if [[ "${LETTERBOX}" == "1" ]]; then
+  train_cmd+=(--letterbox)
+fi
+
 "${train_cmd[@]}"
 
 if [[ "${BUILD_TENSORRT}" == "1" ]]; then
@@ -175,39 +185,55 @@ if [[ "${BUILD_TENSORRT}" == "1" ]]; then
   "${benchmark_cmd[@]}"
 fi
 
-infer_cmd=(
-  uv run python infer_official.py
-  --dataset-dir "${DATASET_DIR}"
-  --split "${SPLIT}"
-  --weights "${CHECKPOINT_PATH}"
-  --output-dir "${INFER_OUTPUT_DIR}"
-  --model-size "${MODEL_SIZE}"
-  --threshold "${THRESHOLD}"
-  --confusion-score-threshold "${CONFUSION_SCORE_THRESHOLD}"
-  --batch-size "${BATCH_SIZE}"
-  --dtype "${INFER_DTYPE}"
-  --warmup-batches "${INFER_WARMUP_BATCHES}"
-)
-
-
-if [[ -n "${NUM_WORKERS}" ]]; then
-  infer_cmd+=(--num-workers "${NUM_WORKERS}")
-fi
-
-if [[ "${OPTIMIZE_INFERENCE}" == "1" ]]; then
-  infer_cmd+=(--optimize)
+if [[ "${LETTERBOX}" == "1" ]]; then
+  # letterbox学習モデルは letterbox 推論で評価（学習と同一前処理＝不整合を避ける）。
+  # eval_letterbox.py が letterbox前処理→per-query argmax→元座標へ逆変換→混同行列 を行う。
+  infer_cmd=(
+    uv run python eval_letterbox.py
+    --dataset-dir "${DATASET_DIR}"
+    --split "${SPLIT}"
+    --weights "${CHECKPOINT_PATH}"
+    --model-size "${MODEL_SIZE}"
+    --output-dir "${INFER_OUTPUT_DIR}"
+    --threshold "${CONFUSION_SCORE_THRESHOLD}"
+    --confusion-score-threshold "${CONFUSION_SCORE_THRESHOLD}"
+  )
+  "${infer_cmd[@]}"
 else
-  infer_cmd+=(--no-optimize)
-fi
+  # 既存経路（square-stretch 推論）
+  infer_cmd=(
+    uv run python infer_official.py
+    --dataset-dir "${DATASET_DIR}"
+    --split "${SPLIT}"
+    --weights "${CHECKPOINT_PATH}"
+    --output-dir "${INFER_OUTPUT_DIR}"
+    --model-size "${MODEL_SIZE}"
+    --threshold "${THRESHOLD}"
+    --confusion-score-threshold "${CONFUSION_SCORE_THRESHOLD}"
+    --batch-size "${BATCH_SIZE}"
+    --dtype "${INFER_DTYPE}"
+    --warmup-batches "${INFER_WARMUP_BATCHES}"
+  )
 
-if [[ "${SAVE_ANNOTATED}" == "1" ]]; then
-  infer_cmd+=(--save-annotated)
-fi
+  if [[ -n "${NUM_WORKERS}" ]]; then
+    infer_cmd+=(--num-workers "${NUM_WORKERS}")
+  fi
 
-if [[ "${BUILD_CONFUSION_MATRIX}" == "1" ]]; then
-  infer_cmd+=(--build-confusion-matrix)
-else
-  infer_cmd+=(--no-build-confusion-matrix)
-fi
+  if [[ "${OPTIMIZE_INFERENCE}" == "1" ]]; then
+    infer_cmd+=(--optimize)
+  else
+    infer_cmd+=(--no-optimize)
+  fi
 
-"${infer_cmd[@]}"
+  if [[ "${SAVE_ANNOTATED}" == "1" ]]; then
+    infer_cmd+=(--save-annotated)
+  fi
+
+  if [[ "${BUILD_CONFUSION_MATRIX}" == "1" ]]; then
+    infer_cmd+=(--build-confusion-matrix)
+  else
+    infer_cmd+=(--no-build-confusion-matrix)
+  fi
+
+  "${infer_cmd[@]}"
+fi

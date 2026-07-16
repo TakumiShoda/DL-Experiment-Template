@@ -65,6 +65,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-use-ema", dest="use_ema", action="store_false")
     parser.set_defaults(use_ema=None)
     parser.add_argument("--resume", type=Path)
+    # letterbox（アス比保持＋黒パディング）で学習する。既定は公式の square-stretch のまま。
+    # 縦長画像の歪みを避けたい実験用。ON時は学習/val/test 全経路が letterbox になる。
+    parser.add_argument("--letterbox", action="store_true")
     return parser.parse_args()
 
 
@@ -96,6 +99,14 @@ def main() -> int:
     ensure_official_layout(args.dataset_dir)
     args.output_dir = resolve_output_dir(args.output_dir, args.model_size)
     args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    # letterbox学習: モデル構築・学習の前に前処理を差し替える（ライブラリ非改変・実行時パッチ）。
+    # データは Roboflow形式・square_resize_div_64=True で make_coco_transforms_square_div_64 が
+    # 使われるため、そこを letterbox 版に差し替える（install_letterbox_transforms が対応）。
+    if args.letterbox:
+        from letterbox_transforms import install_letterbox_transforms
+        install_letterbox_transforms()
+        print("[letterbox] 前処理をアス比保持＋黒パディング(固定res×res)に差し替えました。")
 
     model = MODEL_CLASSES[args.model_size]()
     train_kwargs: dict[str, object] = {
